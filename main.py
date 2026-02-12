@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -111,7 +112,7 @@ def _truncate(s: str, limit: int = 2000) -> str:
     PLUGIN_NAME,
     "openclaw-astr",
     "OpenClaw × Astr QQ 私人助手（网关直连）",
-    "0.1.3",
+    "0.1.5",
     "https://github.com/openclaw/openclaw",
 )
 class OpenClawAstrAssistant(Star):
@@ -128,7 +129,9 @@ class OpenClawAstrAssistant(Star):
         self._session_nonce: Dict[str, int] = {}
         self._pending_confirm_tokens: Dict[str, Dict[str, Any]] = {}
         self._scope_approvals: Dict[str, float] = {}
+        self._approved_action_grants: Dict[str, float] = {}
         self._block_counters: Dict[str, int] = {}
+        self._last_mem_source = "unknown"
 
         self._primary_failures = 0
         self._primary_circuit_open_until = 0.0
@@ -272,6 +275,9 @@ class OpenClawAstrAssistant(Star):
                     status=status,
                     latency_ms=int((_now_ts() - start_ts) * 1000),
                     error=err_text,
+                    denied=status != "ok",
+                    decision_reason="assistant_turn",
+                    error_code="",
                 )
 
     async def _run_openclaw_turn(
@@ -588,6 +594,84 @@ class OpenClawAstrAssistant(Star):
                 pass
         return {}
 
+    def _normalize_tool_outcome(
+        self,
+        *,
+        status: str,
+        error: str = "",
+        error_code: str = "",
+        decision_reason: str = "",
+        result: Any = None,
+        base: Optional[Dict[str, Any]] = None,
+        token: str = "",
+        message: str = "",
+    ) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if isinstance(base, dict):
+            out.update(base)
+
+        normalized_status = status if status in {"ok", "deny", "confirm_required", "error"} else "error"
+        out["status"] = normalized_status
+        out["ok"] = normalized_status == "ok"
+
+        if decision_reason:
+            out["decision_reason"] = decision_reason
+        if error_code:
+            out["error_code"] = error_code
+        if token:
+            out["token"] = token
+        if message:
+            out["message"] = message
+
+        if out["ok"]:
+            if result is not None and "result" not in out:
+                out["result"] = result
+        else:
+            if error:
+                out["error"] = error
+            elif not str(out.get("error", "")).strip():
+                out["error"] = "执行失败"
+        return out
+
+    def _confirm_mode(self) -> str:
+        raw = str(self.config.get("confirm_mode", "strict_bound_once")).strip().lower()
+        if raw in {"legacy_scope_ttl"}:
+            return "legacy_scope_ttl"
+        return "strict_bound_once"
+
+    def _command_conflict_policy(self) -> str:
+        raw = str(self.config.get("command_conflict_policy", "reject")).strip().lower()
+        if raw in {"first_match_legacy"}:
+            return "first_match_legacy"
+        return "reject"
+
+    def _args_hash(self, args: Dict[str, Any]) -> str:
+        try:
+            encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except Exception:
+            encoded = str(args)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+    def _approval_key(self, scope: str, action: str, args_hash: str) -> str:
+        return f"{scope}|{action}|{args_hash}"
+
+    def _is_action_approved(self, event: AstrMessageEvent, action: str, args: Dict[str, Any]) -> bool:
+        if self._confirm_mode() == "legacy_scope_ttl":
+            return self._is_scope_approved(event)
+
+        scope = self._scope_key(event)
+        args_hash = self._args_hash(args)
+        key = self._approval_key(scope, action, args_hash)
+        now = _now_ts()
+        exp = self._approved_action_grants.get(key, 0.0)
+        if exp <= now:
+            self._approved_action_grants.pop(key, None)
+            return False
+
+        # strict_bound_once: consume immediately after matched.
+        self._approved_action_grants.pop(key, None)
+        return True
+
     async def _execute_local_tool(
         self,
         event: AstrMessageEvent,
@@ -596,10 +680,18 @@ class OpenClawAstrAssistant(Star):
         effective_level: int,
     ) -> Dict[str, Any]:
         start = _now_ts()
-        status = "ok"
+        status = "error"
         error = ""
+        error_code = ""
+        decision_reason = ""
         high_risk = False
         confirmed = False
+        outcome = self._normalize_tool_outcome(
+            status="error",
+            error="未知错误",
+            error_code="unknown",
+            decision_reason="init_unknown",
+        )
 
         tool_fn_map = {
             "astr_read_status": (self._tool_astr_read_status, PERMISSION_ORDER["L1"]),
@@ -612,43 +704,106 @@ class OpenClawAstrAssistant(Star):
             "host_file_op": (self._tool_host_file_op, PERMISSION_ORDER["L3"]),
         }
 
-        deny_tools = self._string_set_from_cfg("blacklist_tools")
-        if tool_name in deny_tools:
-            self._inc_block("blacklist_tool")
-            return {"ok": False, "error": f"工具 {tool_name} 在黑名单中"}
-
-        if tool_name not in tool_fn_map:
-            return {"ok": False, "error": f"未知工具: {tool_name}"}
-
-        fn, required_level = tool_fn_map[tool_name]
-        if effective_level < required_level:
-            self._inc_block("permission_deny")
-            return {
-                "ok": False,
-                "error": f"权限不足，{tool_name} 需要 {self._level_name_from_int(required_level)}",
-            }
-
-        high_risk = self._is_high_risk_action(tool_name, args)
-        if high_risk and _safe_bool(self.config.get("high_risk_confirm_enabled", True), True):
-            if not self._is_scope_approved(event):
-                token = self._issue_confirm_token(event, tool_name, args)
-                self._inc_block("confirm_required")
-                return {
-                    "ok": False,
-                    "error": "high_risk_confirmation_required",
-                    "token": token,
-                    "message": f"高危操作需要确认，请执行：/助手 确认 {token}",
-                }
-            confirmed = True
-
         try:
-            result = await fn(event, args, effective_level)
-            return {"ok": True, "result": result}
+            deny_tools = self._string_set_from_cfg("blacklist_tools")
+            if tool_name in deny_tools:
+                self._inc_block("blacklist_tool")
+                status = "deny"
+                error = f"工具 {tool_name} 在黑名单中"
+                error_code = "blacklist_tool"
+                decision_reason = "tool_blacklisted"
+                outcome = self._normalize_tool_outcome(
+                    status=status,
+                    error=error,
+                    error_code=error_code,
+                    decision_reason=decision_reason,
+                )
+            elif tool_name not in tool_fn_map:
+                status = "deny"
+                error = f"未知工具: {tool_name}"
+                error_code = "unknown_tool"
+                decision_reason = "unknown_tool"
+                outcome = self._normalize_tool_outcome(
+                    status=status,
+                    error=error,
+                    error_code=error_code,
+                    decision_reason=decision_reason,
+                )
+            else:
+                fn, required_level = tool_fn_map[tool_name]
+                if effective_level < required_level:
+                    self._inc_block("permission_deny")
+                    status = "deny"
+                    error = f"权限不足，{tool_name} 需要 {self._level_name_from_int(required_level)}"
+                    error_code = "permission_deny"
+                    decision_reason = "permission_deny"
+                    outcome = self._normalize_tool_outcome(
+                        status=status,
+                        error=error,
+                        error_code=error_code,
+                        decision_reason=decision_reason,
+                    )
+                else:
+                    high_risk = self._is_high_risk_action(tool_name, args)
+                    if high_risk and _safe_bool(
+                        self.config.get("high_risk_confirm_enabled", True), True
+                    ):
+                        if not self._is_action_approved(event, tool_name, args):
+                            token = self._issue_confirm_token(event, tool_name, args)
+                            self._inc_block("confirm_required")
+                            status = "confirm_required"
+                            error = "high_risk_confirmation_required"
+                            error_code = "confirm_required"
+                            decision_reason = "high_risk_confirmation_required"
+                            outcome = self._normalize_tool_outcome(
+                                status=status,
+                                error=error,
+                                error_code=error_code,
+                                decision_reason=decision_reason,
+                                token=token,
+                                message=f"高危操作需要确认，请执行：/助手 确认 {token}",
+                            )
+                        else:
+                            confirmed = True
+
+                    if outcome.get("status") not in {"deny", "confirm_required"}:
+                        raw_result = await fn(event, args, effective_level)
+                        if isinstance(raw_result, dict) and raw_result.get("ok") is False:
+                            status = str(raw_result.get("status", "deny")).strip() or "deny"
+                            if status not in {"deny", "confirm_required", "error"}:
+                                status = "deny"
+                            error = str(raw_result.get("error", "执行失败"))
+                            error_code = str(raw_result.get("error_code", "tool_returned_not_ok"))
+                            decision_reason = str(
+                                raw_result.get("decision_reason", "tool_returned_not_ok")
+                            )
+                            outcome = self._normalize_tool_outcome(
+                                status=status,
+                                error=error,
+                                error_code=error_code,
+                                decision_reason=decision_reason,
+                                base=raw_result,
+                            )
+                        else:
+                            status = "ok"
+                            decision_reason = "executed"
+                            outcome = self._normalize_tool_outcome(
+                                status=status,
+                                result=raw_result,
+                                decision_reason=decision_reason,
+                            )
         except Exception as e:
             status = "error"
             error = str(e)
+            error_code = "exception"
+            decision_reason = "tool_exception"
             logger.exception(f"[{PLUGIN_NAME}] tool {tool_name} failed: {e}")
-            return {"ok": False, "error": str(e)}
+            outcome = self._normalize_tool_outcome(
+                status=status,
+                error=error,
+                error_code=error_code,
+                decision_reason=decision_reason,
+            )
         finally:
             self._audit(
                 event=event,
@@ -657,10 +812,14 @@ class OpenClawAstrAssistant(Star):
                 high_risk=high_risk,
                 confirmed=confirmed,
                 action_category=self._tool_action_category(tool_name),
-                status=status,
+                status=str(outcome.get("status", status) or "error"),
                 latency_ms=int((_now_ts() - start) * 1000),
-                error=error,
+                error=str(outcome.get("error", error) or ""),
+                denied=str(outcome.get("status", status) or "error") != "ok",
+                decision_reason=str(outcome.get("decision_reason", decision_reason) or ""),
+                error_code=str(outcome.get("error_code", error_code) or ""),
             )
+        return outcome
 
     async def _tool_astr_read_status(
         self, event: AstrMessageEvent, args: Dict[str, Any], _: int
@@ -681,6 +840,7 @@ class OpenClawAstrAssistant(Star):
             "user_id": str(event.get_sender_id() or ""),
             "permission_level": self._level_name_from_int(self._get_global_permission_level()),
             "mem_available_mb": self._mem_available_mb(),
+            "mem_available_mb_source": self._last_mem_source,
             "using_provider": using_provider,
             "circuit_open_until": self._primary_circuit_open_until,
             "block_counters": self._block_counters,
@@ -760,7 +920,13 @@ class OpenClawAstrAssistant(Star):
         arguments = str(args.get("arguments", "")).strip()
         plugin_name = str(args.get("plugin_name", "")).strip()
         if not command_name:
-            return {"ok": False, "error": "缺少 command_name"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "缺少 command_name",
+                "error_code": "missing_command_name",
+                "decision_reason": "missing_command_name",
+            }
 
         full_command = f"{command_name} {arguments}".strip() if arguments else command_name
         head_command = full_command.split(maxsplit=1)[0] if full_command else command_name
@@ -768,16 +934,34 @@ class OpenClawAstrAssistant(Star):
         deny_commands = self._string_set_from_cfg("blacklist_commands")
         if command_name in deny_commands or head_command in deny_commands or full_command in deny_commands:
             self._inc_block("blacklist_command")
-            return {"ok": False, "error": f"命令 {full_command} 在黑名单中"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"命令 {full_command} 在黑名单中",
+                "error_code": "blacklist_command",
+                "decision_reason": "command_blacklisted",
+            }
         deny_plugins = self._string_set_from_cfg("blacklist_plugins")
         if plugin_name and plugin_name in deny_plugins:
             self._inc_block("blacklist_plugin")
-            return {"ok": False, "error": f"插件 {plugin_name} 在黑名单中"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"插件 {plugin_name} 在黑名单中",
+                "error_code": "blacklist_plugin",
+                "decision_reason": "plugin_blacklisted",
+            }
 
         trigger_prefix = str(self.config.get("trigger_prefix", "助手")).strip() or "助手"
         if head_command in {"助手", trigger_prefix}:
             self._inc_block("assistant_recursion_block")
-            return {"ok": False, "error": "禁止通过 astr_exec_command 递归调用助手自身。"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "禁止通过 astr_exec_command 递归调用助手自身。",
+                "error_code": "assistant_recursion_block",
+                "decision_reason": "assistant_recursion_block",
+            }
 
         matched_handlers, parse_errors = self._collect_command_matches(
             event=event,
@@ -789,22 +973,69 @@ class OpenClawAstrAssistant(Star):
             if parse_errors:
                 return {
                     "ok": False,
+                    "status": "deny",
                     "error": "未匹配到可执行命令",
+                    "error_code": "command_not_matched",
+                    "decision_reason": "command_not_matched",
                     "details": parse_errors[:3],
                 }
-            return {"ok": False, "error": "未找到匹配命令处理器"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "未找到匹配命令处理器",
+                "error_code": "command_handler_not_found",
+                "decision_reason": "command_handler_not_found",
+            }
+
+        if len(matched_handlers) > 1 and self._command_conflict_policy() != "first_match_legacy":
+            self._inc_block("command_ambiguous")
+            candidates = []
+            for h, _parsed, cmd in matched_handlers[:8]:
+                candidates.append(
+                    {
+                        "plugin": self._handler_plugin_name(h),
+                        "handler": h.handler_full_name,
+                        "command": cmd,
+                    }
+                )
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "命令匹配到多个处理器，请补充 plugin_name 指定目标插件。",
+                "error_code": "command_ambiguous",
+                "decision_reason": "multiple_command_handlers",
+                "candidates": candidates,
+            }
 
         handler, parsed_params, matched_command = matched_handlers[0]
         resolved_plugin = self._handler_plugin_name(handler)
         if resolved_plugin in deny_plugins:
             self._inc_block("blacklist_plugin")
-            return {"ok": False, "error": f"插件 {resolved_plugin} 在黑名单中"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"插件 {resolved_plugin} 在黑名单中",
+                "error_code": "blacklist_plugin",
+                "decision_reason": "plugin_blacklisted",
+            }
         if matched_command in deny_commands:
             self._inc_block("blacklist_command")
-            return {"ok": False, "error": f"命令 {matched_command} 在黑名单中"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"命令 {matched_command} 在黑名单中",
+                "error_code": "blacklist_command",
+                "decision_reason": "command_blacklisted",
+            }
         if resolved_plugin == PLUGIN_NAME:
             self._inc_block("assistant_recursion_block")
-            return {"ok": False, "error": "禁止通过 astr_exec_command 调度本插件命令。"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "禁止通过 astr_exec_command 调度本插件命令。",
+                "error_code": "assistant_recursion_block",
+                "decision_reason": "assistant_recursion_block",
+            }
 
         outputs: List[str] = []
         state = self._snapshot_event_state(event)
@@ -832,7 +1063,10 @@ class OpenClawAstrAssistant(Star):
             logger.exception(f"[{PLUGIN_NAME}] 执行命令失败: {e}")
             return {
                 "ok": False,
+                "status": "error",
                 "error": f"命令执行失败: {e}",
+                "error_code": "command_execute_failed",
+                "decision_reason": "command_execute_failed",
                 "plugin": resolved_plugin,
                 "handler": handler.handler_full_name,
             }
@@ -841,6 +1075,7 @@ class OpenClawAstrAssistant(Star):
 
         return {
             "ok": True,
+            "status": "ok",
             "plugin": resolved_plugin,
             "handler": handler.handler_full_name,
             "matched_command": matched_command,
@@ -854,7 +1089,13 @@ class OpenClawAstrAssistant(Star):
     ) -> Dict[str, Any]:
         tool_name = str(args.get("tool_name", "")).strip()
         if not tool_name:
-            return {"ok": False, "error": "缺少 tool_name"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "缺少 tool_name",
+                "error_code": "missing_tool_name",
+                "decision_reason": "missing_tool_name",
+            }
         tool_args = args.get("arguments", {})
         if not isinstance(tool_args, dict):
             tool_args = {}
@@ -862,21 +1103,36 @@ class OpenClawAstrAssistant(Star):
         deny_tools = self._string_set_from_cfg("blacklist_tools")
         if tool_name in deny_tools:
             self._inc_block("blacklist_tool")
-            return {"ok": False, "error": f"工具 {tool_name} 在黑名单中"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"工具 {tool_name} 在黑名单中",
+                "error_code": "blacklist_tool",
+                "decision_reason": "tool_blacklisted",
+            }
 
         tool_manager = self.context.get_llm_tool_manager()
         tool = tool_manager.get_func(tool_name)
         if not tool:
-            return {"ok": False, "error": f"未找到 Astr 工具: {tool_name}"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"未找到 Astr 工具: {tool_name}",
+                "error_code": "astr_tool_not_found",
+                "decision_reason": "astr_tool_not_found",
+            }
 
         handler = getattr(tool, "handler", None)
         if handler is None:
             return {
                 "ok": False,
+                "status": "deny",
                 "error": (
                     f"工具 {tool_name} 不支持直接以 event 调度（可能为 MCP/Handoff 专用工具），"
                     "请使用 OpenClaw 主链路自动调用。"
                 ),
+                "error_code": "astr_tool_not_invokable",
+                "decision_reason": "astr_tool_not_invokable",
             }
 
         module_path = str(getattr(tool, "handler_module_path", "") or getattr(handler, "__module__", ""))
@@ -884,7 +1140,13 @@ class OpenClawAstrAssistant(Star):
         deny_plugins = self._string_set_from_cfg("blacklist_plugins")
         if resolved_plugin in deny_plugins:
             self._inc_block("blacklist_plugin")
-            return {"ok": False, "error": f"插件 {resolved_plugin} 在黑名单中"}
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"插件 {resolved_plugin} 在黑名单中",
+                "error_code": "blacklist_plugin",
+                "decision_reason": "plugin_blacklisted",
+            }
 
         timeout_s = max(5, _safe_int(self.config.get("tool_call_timeout_seconds", 45), 45))
         start_ts = _now_ts()
@@ -900,17 +1162,28 @@ class OpenClawAstrAssistant(Star):
         except asyncio.TimeoutError:
             return {
                 "ok": False,
+                "status": "error",
                 "error": f"工具执行超时（>{timeout_s}s）",
+                "error_code": "astr_tool_timeout",
+                "decision_reason": "astr_tool_timeout",
                 "tool_name": tool_name,
             }
         except Exception as e:
             logger.exception(f"[{PLUGIN_NAME}] 执行工具失败: {e}")
-            return {"ok": False, "error": f"工具执行失败: {e}", "tool_name": tool_name}
+            return {
+                "ok": False,
+                "status": "error",
+                "error": f"工具执行失败: {e}",
+                "error_code": "astr_tool_execute_failed",
+                "decision_reason": "astr_tool_execute_failed",
+                "tool_name": tool_name,
+            }
         finally:
             self._restore_event_state(event, state)
 
         return {
             "ok": True,
+            "status": "ok",
             "tool_name": tool_name,
             "plugin": resolved_plugin,
             "latency_ms": int((_now_ts() - start_ts) * 1000),
@@ -1169,6 +1442,7 @@ class OpenClawAstrAssistant(Star):
             "effective_parallel_turns": self._semaphore_limit,
             "parallel_clamped": self._configured_parallel_turns != self._semaphore_limit,
             "mem_available_mb": mem_mb,
+            "mem_available_mb_source": self._last_mem_source,
             "runtime_uid": os.geteuid(),
             "circuit_open_until": self._primary_circuit_open_until,
             "primary_failures": self._primary_failures,
@@ -1204,12 +1478,14 @@ class OpenClawAstrAssistant(Star):
             f"- 触发者: {event.get_sender_name()} ({event.get_sender_id()})",
             f"- 会话: {getattr(event, 'unified_msg_origin', '')}",
             f"- 权限等级: {data['permission_level']}",
-            f"- 可用内存: {data['mem_available_mb']}MB",
+            f"- 可用内存: {data['mem_available_mb']}MB ({data['mem_available_mb_source']})",
             (
                 f"- 并发上限: {data['effective_parallel_turns']} "
                 f"(配置值={data['configured_parallel_turns']}, "
                 f"强制钳制={'是' if data['parallel_clamped'] else '否'})"
             ),
+            f"- 确认模式: {self._confirm_mode()}",
+            f"- 命令冲突策略: {self._command_conflict_policy()}",
             f"- 网关主地址: {data['gateway_primary_url'] or '(未配置)'}",
             f"- 网关备地址: {data['gateway_backup_url'] or '(未配置)'}",
             f"- 执行器优先级: {data['executor_priority']}",
@@ -1313,16 +1589,29 @@ class OpenClawAstrAssistant(Star):
             return "确认令牌与当前会话不匹配。"
 
         ttl = max(30, _safe_int(self.config.get("confirm_ttl_seconds", 300), 300))
-        self._scope_approvals[self._scope_key(event)] = now + ttl
+        if self._confirm_mode() == "legacy_scope_ttl":
+            self._scope_approvals[self._scope_key(event)] = now + ttl
+            self._pending_confirm_tokens.pop(token, None)
+            return f"高危确认已生效（legacy scope，{ttl}s），请重试刚才的任务。"
+
+        action = str(item.get("action", "")).strip()
+        args_hash = str(item.get("args_hash", "")).strip()
+        if not action or not args_hash:
+            self._pending_confirm_tokens.pop(token, None)
+            return "确认令牌缺少动作信息，请重新触发一次高危操作。"
+        approval_key = self._approval_key(self._scope_key(event), action, args_hash)
+        self._approved_action_grants[approval_key] = now + ttl
         self._pending_confirm_tokens.pop(token, None)
-        return f"高危确认已生效（{ttl}s），请重试刚才的任务。"
+        return f"高危确认已生效（单次绑定，{ttl}s），请重试刚才的任务。"
 
     def _issue_confirm_token(self, event: AstrMessageEvent, action: str, args: Dict[str, Any]) -> str:
-        token = uuid.uuid4().hex[:8]
+        token = uuid.uuid4().hex[:12]
         ttl = max(30, _safe_int(self.config.get("confirm_ttl_seconds", 300), 300))
+        args_hash = self._args_hash(args)
         self._pending_confirm_tokens[token] = {
             "scope": self._scope_key(event),
             "action": action,
+            "args_hash": args_hash,
             "args_preview": str(args)[:200],
             "expires_at": _now_ts() + ttl,
         }
@@ -1656,7 +1945,19 @@ class OpenClawAstrAssistant(Star):
             self._semaphore_limit = 1
             self._turn_semaphore = asyncio.Semaphore(1)
 
-    def _mem_available_mb(self) -> int:
+    def _read_int_file(self, path: str) -> Optional[int]:
+        try:
+            raw = Path(path).read_text(encoding="utf-8").strip()
+            if not raw or raw.lower() == "max":
+                return None
+            value = int(raw)
+            if value < 0:
+                return None
+            return value
+        except Exception:
+            return None
+
+    def _host_mem_available_mb(self) -> int:
         try:
             with open("/proc/meminfo", "r", encoding="utf-8") as f:
                 for line in f:
@@ -1667,6 +1968,48 @@ class OpenClawAstrAssistant(Star):
         except Exception:
             pass
         return -1
+
+    def _cgroup_v2_available_mb(self) -> Optional[int]:
+        limit_b = self._read_int_file("/sys/fs/cgroup/memory.max")
+        used_b = self._read_int_file("/sys/fs/cgroup/memory.current")
+        if limit_b is None or used_b is None:
+            return None
+        # Large sentinel values indicate "unlimited" in some runtimes.
+        if limit_b >= (1 << 60):
+            return None
+        return max(0, (limit_b - used_b) // (1024 * 1024))
+
+    def _cgroup_v1_available_mb(self) -> Optional[int]:
+        limit_b = self._read_int_file("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        used_b = self._read_int_file("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        if limit_b is None or used_b is None:
+            return None
+        if limit_b >= (1 << 60):
+            return None
+        return max(0, (limit_b - used_b) // (1024 * 1024))
+
+    def _mem_available_mb(self) -> int:
+        candidates: List[Tuple[str, int]] = []
+
+        host_mb = self._host_mem_available_mb()
+        if host_mb >= 0:
+            candidates.append(("host_meminfo", host_mb))
+
+        cgv2_mb = self._cgroup_v2_available_mb()
+        if cgv2_mb is not None:
+            candidates.append(("cgroup_v2", cgv2_mb))
+
+        cgv1_mb = self._cgroup_v1_available_mb()
+        if cgv1_mb is not None:
+            candidates.append(("cgroup_v1", cgv1_mb))
+
+        if not candidates:
+            self._last_mem_source = "unknown"
+            return -1
+
+        source, value = min(candidates, key=lambda x: x[1])
+        self._last_mem_source = source
+        return value
 
     def _is_heavy_request(self, event: AstrMessageEvent, text: str) -> bool:
         lower = text.lower()
@@ -1749,7 +2092,7 @@ class OpenClawAstrAssistant(Star):
 
     def _classify_gateway_probe_error(self, msg: str) -> str:
         s = (msg or "").lower()
-        if "http 401" in s or "unauthorized" in s:
+        if "http 401" in s or "http 403" in s or "unauthorized" in s or "forbidden" in s:
             return "auth_failed"
         if "http 404" in s:
             return "responses_endpoint_not_enabled_or_not_found"
@@ -1840,6 +2183,9 @@ class OpenClawAstrAssistant(Star):
         latency_ms: int,
         error: str,
         action_category: str = "",
+        decision_reason: str = "",
+        error_code: str = "",
+        denied: bool = False,
     ):
         try:
             rec = {
@@ -1855,6 +2201,9 @@ class OpenClawAstrAssistant(Star):
                 "high_risk": high_risk,
                 "confirmed": confirmed,
                 "status": status,
+                "denied": denied,
+                "decision_reason": decision_reason,
+                "error_code": error_code,
                 "latency_ms": latency_ms,
                 "error": error,
             }

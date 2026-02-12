@@ -29,6 +29,7 @@
 - 执行链固定：权限校验 -> 黑名单校验 -> 高危确认 -> 执行 -> 审计。
 - 黑名单维度：`blacklist_plugins` / `blacklist_commands` / `blacklist_tools` / `blacklist_shell_patterns`。
 - 高危确认默认开启：命中高危动作后返回 token，需 `/助手 确认 <token>` 才可执行。
+- 默认确认模式：`confirm_mode=strict_bound_once`（动作+参数+会话强绑定，单次消费）。
 - 审计日志：`data/plugin_data/astrbot_plugin_openclaw_assistant/audit.jsonl`（追加写入）。
 
 ## 资源保护
@@ -51,6 +52,8 @@
 可选：
 - `gateway_backup_url`（不配则主网关故障时直接失败）
 - `tool_call_timeout_seconds`（`astr_exec_tool` 超时控制，默认 45s）
+- `confirm_mode`（`strict_bound_once` / `legacy_scope_ttl`）
+- `command_conflict_policy`（`reject` / `first_match_legacy`）
 
 未配置主网关时，插件进入“仅诊断模式”。
 
@@ -65,6 +68,7 @@
 后端模板仓库（独立）：
 - `https://github.com/wangyingxuan383-ai/openclaw-astr-assistant`
 - 使用其中 `deploy/openclaw-sidecar/` 目录文件完成 sidecar 部署。
+- 建议固定 `OPENCLAW_VERSION`（默认 `2026.2.9`）保证可重复部署。
 
 ## Sidecar 快速启动
 在 `/root/openclaw-assistant-backend` 下：
@@ -77,6 +81,16 @@ docker compose -f openclaw_sidecar.compose.yml up -d
 docker compose -f openclaw_sidecar.compose.yml ps
 ```
 
+## Sidecar 升级/回滚（版本固定）
+- 默认固定版本：`OPENCLAW_VERSION=2026.2.9`。
+- 升级：修改 `.env` 中 `OPENCLAW_VERSION` 后执行：
+
+```bash
+docker compose -f openclaw_sidecar.compose.yml up -d --force-recreate
+```
+
+- 回滚：将 `OPENCLAW_VERSION` 改回上一版本并重建容器。
+
 ## 诊断排障要点
 `/助手 诊断` 会显示：
 - 并发钳制状态（配置值 vs 实际值）
@@ -85,5 +99,6 @@ docker compose -f openclaw_sidecar.compose.yml ps
 
 常见错误码：
 - `auth_failed`: token 不一致或缺失
+- `command_ambiguous`: 命中多个同名命令，需补 `plugin_name`
 - `responses_endpoint_not_enabled_or_not_found`: sidecar 未开启 responses 端点
 - `network_or_unreachable`: 端口未监听/容器未启动/网络异常

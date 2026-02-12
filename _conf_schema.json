@@ -66,6 +66,16 @@
     "hint": "确认后在该时间窗口内可执行高危操作",
     "default": 300
   },
+  "confirm_mode": {
+    "description": "高危确认模式",
+    "type": "string",
+    "options": [
+      "strict_bound_once",
+      "legacy_scope_ttl"
+    ],
+    "hint": "strict_bound_once=动作+参数强绑定且一次性消费；legacy_scope_ttl=旧版会话范围放行",
+    "default": "strict_bound_once"
+  },
   "privacy_mask_enabled": {
     "description": "启用隐私脱敏",
     "type": "bool",
@@ -149,6 +159,16 @@
     "type": "int",
     "hint": "兼容保留项；V1 运行时会强制钳制为 1（可在诊断查看）",
     "default": 1
+  },
+  "command_conflict_policy": {
+    "description": "命令冲突处理策略",
+    "type": "string",
+    "options": [
+      "reject",
+      "first_match_legacy"
+    ],
+    "hint": "reject=命中多个同名命令时拒绝并返回候选；first_match_legacy=保持旧版首个命中",
+    "default": "reject"
   },
   "tool_call_timeout_seconds": {
     "description": "Astr工具执行超时（秒）",
