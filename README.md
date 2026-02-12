@@ -1,5 +1,10 @@
 # OpenClaw Astr 助手插件（QQ / V1）
 
+## 仓库边界
+- 本仓库仅包含 Astr 插件代码：`main.py` / `_conf_schema.json` / `metadata.yaml`。
+- 后端 sidecar 部署模板独立在仓库：
+- `https://github.com/wangyingxuan383-ai/openclaw-astr-assistant`
+
 ## 命令
 - `/助手 <任务>` 或 `助手 <任务>`（裸命令必须“前缀+空格”）
 - `/助手 诊断`
@@ -57,11 +62,9 @@
 - `/root/openclaw-assistant-backend/data/openclaw_home`
 - `/root/openclaw-assistant-backend/data/openclaw_workspace`
 
-仓库模板目录：
-- `deploy/openclaw-sidecar/openclaw_sidecar.compose.yml`
-- `deploy/openclaw-sidecar/openclaw_sidecar.config.json5`
-- `deploy/openclaw-sidecar/.env.example`
-- `deploy/openclaw-sidecar/RUNBOOK.md`
+后端模板仓库（独立）：
+- `https://github.com/wangyingxuan383-ai/openclaw-astr-assistant`
+- 使用其中 `deploy/openclaw-sidecar/` 目录文件完成 sidecar 部署。
 
 ## Sidecar 快速启动
 在 `/root/openclaw-assistant-backend` 下：
