@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1 (2026-02-13)
+- Documentation alignment:
+  - Added backend `/web/models` one-click Astr config pull note to README.
+  - Clarified that QQ export push and backend web pull can coexist as dual sync paths.
+
 ## v0.2.0 (2026-02-12)
 - Added V1.1 backend bridge capabilities:
   - `/助手 模型导出JSON` now supports auto push to backend `POST /api/v1/models/import-astr`.
