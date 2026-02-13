@@ -148,6 +148,30 @@
     "hint": "将使用 model=openclaw:<agent_id>",
     "default": "main"
   },
+  "backend_api_url": {
+    "description": "后端API地址",
+    "type": "string",
+    "hint": "独立后端服务地址，例如 http://127.0.0.1:18889",
+    "default": "http://127.0.0.1:18889"
+  },
+  "backend_api_token": {
+    "description": "后端API Bearer Token",
+    "type": "string",
+    "hint": "对应 backend-service 的 BACKEND_API_TOKEN",
+    "default": ""
+  },
+  "backend_request_timeout_seconds": {
+    "description": "后端请求超时（秒）",
+    "type": "int",
+    "hint": "建议 5-30 秒",
+    "default": 15
+  },
+  "model_sync_auto_push": {
+    "description": "模型导出后自动推送后端",
+    "type": "bool",
+    "hint": "开启后，/助手 模型导出JSON 会自动调用后端同步接口",
+    "default": true
+  },
   "request_timeout_seconds": {
     "description": "网关请求超时（秒）",
     "type": "int",
@@ -175,6 +199,30 @@
     "type": "int",
     "hint": "用于 astr_exec_tool 的本地工具调度超时控制，建议 15-120 秒",
     "default": 45
+  },
+  "executor_backend_enabled": {
+    "description": "启用后端执行器桥接",
+    "type": "bool",
+    "hint": "开启后允许通过 backend_exec_job 调用后端 Codex 执行器",
+    "default": true
+  },
+  "executor_wait_timeout_seconds": {
+    "description": "执行器等待超时（秒）",
+    "type": "int",
+    "hint": "backend_exec_job wait=true 时的轮询等待上限",
+    "default": 45
+  },
+  "executor_poll_interval_seconds": {
+    "description": "执行器轮询间隔（秒）",
+    "type": "int",
+    "hint": "backend_exec_job 轮询后端任务状态的间隔",
+    "default": 2
+  },
+  "executor_allow_global_workdir": {
+    "description": "执行器允许全局目录",
+    "type": "bool",
+    "hint": "true=允许任意 cwd；false=仅允许 /root/AstrBot 与 /root/openclaw-assistant-backend",
+    "default": true
   },
   "executor_priority": {
     "description": "执行器优先级策略",

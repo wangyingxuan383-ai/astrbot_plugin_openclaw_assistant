@@ -69,9 +69,11 @@ TOOL_ACTION_CATEGORY = {
     "astr_exec_tool": "astr_exec_tool",
     "host_exec": "host_exec",
     "host_file_op": "host_file_op",
+    "backend_exec_job": "host_exec",
 }
 
 DEFAULT_GATEWAY_PRIMARY_URL = "http://127.0.0.1:18789"
+DEFAULT_BACKEND_API_URL = "http://127.0.0.1:18889"
 
 
 def _now_ts() -> float:
@@ -112,7 +114,7 @@ def _truncate(s: str, limit: int = 2000) -> str:
     PLUGIN_NAME,
     "openclaw-astr",
     "OpenClaw × Astr QQ 私人助手（网关直连）",
-    "0.1.5",
+    "0.2.0",
     "https://github.com/openclaw/openclaw",
 )
 class OpenClawAstrAssistant(Star):
@@ -132,6 +134,14 @@ class OpenClawAstrAssistant(Star):
         self._approved_action_grants: Dict[str, float] = {}
         self._block_counters: Dict[str, int] = {}
         self._last_mem_source = "unknown"
+        self._last_backend_sync: Dict[str, Any] = {
+            "time": "",
+            "ok": False,
+            "message": "未同步",
+            "error_code": "",
+            "trace_id": "",
+            "provider_count": 0,
+        }
 
         self._primary_failures = 0
         self._primary_circuit_open_until = 0.0
@@ -218,7 +228,7 @@ class OpenClawAstrAssistant(Star):
             yield event.plain_result(msg)
             return
         if head in {"模型导出JSON", "模型导出", "导出模型"}:
-            msg = self._export_model_mapping(event)
+            msg = await self._export_model_mapping(event)
             yield event.plain_result(msg)
             return
         if head in {"确认", "confirm"}:
@@ -459,6 +469,18 @@ class OpenClawAstrAssistant(Star):
                             "recursive": {"type": "boolean"},
                         },
                         required=["operation", "path"],
+                    ),
+                    self._tool_schema(
+                        "backend_exec_job",
+                        "提交后端执行器任务（当前仅 Codex，受权限/黑名单/高危确认约束）。",
+                        {
+                            "task": {"type": "string"},
+                            "cwd": {"type": "string"},
+                            "executor": {"type": "string", "enum": ["codex", "gemini", "shell"]},
+                            "allow_danger": {"type": "boolean"},
+                            "wait": {"type": "boolean"},
+                        },
+                        required=["task"],
                     ),
                 ]
             )
@@ -702,6 +724,7 @@ class OpenClawAstrAssistant(Star):
             "astr_exec_tool": (self._tool_astr_exec_tool, PERMISSION_ORDER["L2"]),
             "host_exec": (self._tool_host_exec, PERMISSION_ORDER["L3"]),
             "host_file_op": (self._tool_host_file_op, PERMISSION_ORDER["L3"]),
+            "backend_exec_job": (self._tool_backend_exec_job, PERMISSION_ORDER["L3"]),
         }
 
         try:
@@ -805,10 +828,21 @@ class OpenClawAstrAssistant(Star):
                 decision_reason=decision_reason,
             )
         finally:
+            audit_params = dict(args) if isinstance(args, dict) else {}
+            backend_job_id = str(
+                outcome.get("backend_job_id")
+                or outcome.get("job_id")
+                or ""
+            ).strip()
+            backend_executor = str(outcome.get("executor", "")).strip()
+            if backend_job_id:
+                audit_params["backend_job_id"] = backend_job_id
+            if backend_executor:
+                audit_params["executor"] = backend_executor
             self._audit(
                 event=event,
                 action_type=tool_name,
-                params_summary=args,
+                params_summary=audit_params,
                 high_risk=high_risk,
                 confirmed=confirmed,
                 action_category=self._tool_action_category(tool_name),
@@ -818,6 +852,8 @@ class OpenClawAstrAssistant(Star):
                 denied=str(outcome.get("status", status) or "error") != "ok",
                 decision_reason=str(outcome.get("decision_reason", decision_reason) or ""),
                 error_code=str(outcome.get("error_code", error_code) or ""),
+                backend_job_id=backend_job_id,
+                executor=backend_executor,
             )
         return outcome
 
@@ -1329,6 +1365,212 @@ class OpenClawAstrAssistant(Star):
 
         return {"ok": False, "error": f"不支持的 operation: {operation}"}
 
+    async def _tool_backend_exec_job(
+        self, _event: AstrMessageEvent, args: Dict[str, Any], effective_level: int
+    ) -> Dict[str, Any]:
+        if not _safe_bool(self.config.get("executor_backend_enabled", True), True):
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "后端执行器已禁用（executor_backend_enabled=false）",
+                "error_code": "backend_executor_disabled",
+                "decision_reason": "backend_executor_disabled",
+            }
+
+        if effective_level < PERMISSION_ORDER["L3"]:
+            self._inc_block("permission_deny")
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "执行器任务至少需要 L3 权限",
+                "error_code": "permission_deny",
+                "decision_reason": "permission_deny",
+            }
+
+        task = str(args.get("task", "")).strip()
+        if not task:
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "缺少 task",
+                "error_code": "missing_task",
+                "decision_reason": "missing_task",
+            }
+
+        executor = str(args.get("executor", "codex")).strip().lower() or "codex"
+        if executor == "gemini":
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "Gemini 执行器在当前版本未启用",
+                "error_code": "executor_not_available",
+                "decision_reason": "executor_not_available",
+            }
+        if executor != "codex":
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": f"不支持的执行器: {executor}",
+                "error_code": "executor_not_available",
+                "decision_reason": "executor_not_available",
+            }
+
+        allow_danger = _safe_bool(args.get("allow_danger", False), False)
+        if allow_danger and effective_level < PERMISSION_ORDER["L4"]:
+            self._inc_block("permission_deny")
+            return {
+                "ok": False,
+                "status": "deny",
+                "error": "allow_danger 需要 L4 权限",
+                "error_code": "permission_deny",
+                "decision_reason": "permission_deny",
+            }
+
+        cwd = str(args.get("cwd", "")).strip() or "/root"
+        if not _safe_bool(self.config.get("executor_allow_global_workdir", True), True):
+            allowed = ["/root/AstrBot", "/root/openclaw-assistant-backend"]
+            real_cwd = os.path.realpath(cwd)
+            if not any(real_cwd == p or real_cwd.startswith(p + "/") for p in allowed):
+                self._inc_block("workdir_not_allowed")
+                return {
+                    "ok": False,
+                    "status": "deny",
+                    "error": f"cwd 不在允许范围内: {cwd}",
+                    "error_code": "workdir_not_allowed",
+                    "decision_reason": "workdir_not_allowed",
+                }
+
+        if not self._backend_is_configured():
+            return {
+                "ok": False,
+                "status": "error",
+                "error": "后端 API 未配置，请检查 backend_api_url",
+                "error_code": "backend_unreachable",
+                "decision_reason": "backend_unconfigured",
+            }
+
+        submit_payload = {
+            "executor": executor,
+            "task": task,
+            "cwd": cwd,
+            "permission_level": self._level_name_from_int(effective_level),
+            "allow_danger": allow_danger,
+        }
+        try:
+            submit = await self._backend_post_json("/api/v1/executor/jobs", submit_payload)
+        except Exception as e:
+            err = str(e)
+            return {
+                "ok": False,
+                "status": "error",
+                "error": f"提交后端任务失败: {err}",
+                "error_code": self._classify_backend_error(err),
+                "decision_reason": "backend_submit_failed",
+            }
+
+        job_id = str(submit.get("job_id", "")).strip()
+        backend_trace_id = str(submit.get("trace_id", "")).strip()
+        if not job_id:
+            return {
+                "ok": False,
+                "status": "error",
+                "error": "后端未返回 job_id",
+                "error_code": "backend_invalid_response",
+                "decision_reason": "backend_invalid_response",
+                "backend_trace_id": backend_trace_id,
+            }
+
+        wait_result = _safe_bool(args.get("wait", True), True)
+        if not wait_result:
+            return {
+                "ok": True,
+                "status": "ok",
+                "job_id": job_id,
+                "backend_job_id": job_id,
+                "executor": executor,
+                "state": "queued",
+                "backend_trace_id": backend_trace_id,
+            }
+
+        timeout_s = max(
+            5,
+            _safe_int(
+                self.config.get("executor_wait_timeout_seconds", 45),
+                45,
+            ),
+        )
+        poll_s = max(
+            1,
+            _safe_int(
+                self.config.get("executor_poll_interval_seconds", 2),
+                2,
+            ),
+        )
+        start_ts = _now_ts()
+        last_state = "queued"
+        while _now_ts() - start_ts <= timeout_s:
+            try:
+                data = await self._backend_get_json(f"/api/v1/executor/jobs/{job_id}")
+                job = data.get("job", {}) if isinstance(data.get("job"), dict) else {}
+                state = str(job.get("state", "")).strip().lower()
+                if state:
+                    last_state = state
+                if state in {"queued", "running"}:
+                    await asyncio.sleep(poll_s)
+                    continue
+                if state == "succeeded":
+                    return {
+                        "ok": True,
+                        "status": "ok",
+                        "job_id": job_id,
+                        "backend_job_id": job_id,
+                        "executor": executor,
+                        "state": state,
+                        "output_text": str(job.get("result_text", "")),
+                        "backend_trace_id": backend_trace_id or str(data.get("trace_id", "")),
+                    }
+                if state in {"failed", "canceled"}:
+                    return {
+                        "ok": False,
+                        "status": "error",
+                        "error": str(job.get("error", "后端任务执行失败")),
+                        "error_code": str(job.get("error_code", "executor_nonzero_exit")),
+                        "decision_reason": "backend_job_failed",
+                        "job_id": job_id,
+                        "backend_job_id": job_id,
+                        "executor": executor,
+                        "state": state,
+                        "output_text": str(job.get("result_text", "")),
+                        "backend_trace_id": backend_trace_id or str(data.get("trace_id", "")),
+                    }
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "error": f"查询后端任务失败: {e}",
+                    "error_code": self._classify_backend_error(str(e)),
+                    "decision_reason": "backend_job_query_failed",
+                    "job_id": job_id,
+                    "backend_job_id": job_id,
+                    "executor": executor,
+                    "state": last_state,
+                    "backend_trace_id": backend_trace_id,
+                }
+            await asyncio.sleep(poll_s)
+
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"等待后端任务超时（>{timeout_s}s）",
+            "error_code": "executor_timeout",
+            "decision_reason": "backend_job_wait_timeout",
+            "job_id": job_id,
+            "backend_job_id": job_id,
+            "executor": executor,
+            "state": last_state,
+            "backend_trace_id": backend_trace_id,
+        }
+
     async def _gateway_post_responses(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         urls = self._gateway_url_candidates()
         if not urls:
@@ -1408,6 +1650,67 @@ class OpenClawAstrAssistant(Star):
             "Content-Type": "application/json",
         }
 
+    def _backend_base_url(self) -> str:
+        return (
+            str(self.config.get("backend_api_url", DEFAULT_BACKEND_API_URL))
+            .strip()
+            .rstrip("/")
+        )
+
+    def _backend_is_configured(self) -> bool:
+        return bool(self._backend_base_url())
+
+    def _backend_headers(self) -> Dict[str, str]:
+        token = str(self.config.get("backend_api_token", "")).strip()
+        if not token:
+            return {"Content-Type": "application/json"}
+        return {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+
+    def _backend_timeout_seconds(self) -> int:
+        return max(3, _safe_int(self.config.get("backend_request_timeout_seconds", 15), 15))
+
+    async def _backend_post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        base = self._backend_base_url()
+        if not base:
+            raise RuntimeError("backend_api_url 未配置")
+        url = f"{base}{path}"
+        session = await self._get_http_session()
+        async with session.post(
+            url,
+            headers=self._backend_headers(),
+            json=payload,
+            timeout=ClientTimeout(total=self._backend_timeout_seconds()),
+        ) as resp:
+            text = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"HTTP {resp.status}: {_truncate(text, 500)}")
+            data = json.loads(text) if text else {}
+            if isinstance(data, dict):
+                return data
+            raise RuntimeError("backend_invalid_response")
+
+    async def _backend_get_json(self, path: str) -> Dict[str, Any]:
+        base = self._backend_base_url()
+        if not base:
+            raise RuntimeError("backend_api_url 未配置")
+        url = f"{base}{path}"
+        session = await self._get_http_session()
+        async with session.get(
+            url,
+            headers=self._backend_headers(),
+            timeout=ClientTimeout(total=self._backend_timeout_seconds()),
+        ) as resp:
+            text = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"HTTP {resp.status}: {_truncate(text, 500)}")
+            data = json.loads(text) if text else {}
+            if isinstance(data, dict):
+                return data
+            raise RuntimeError("backend_invalid_response")
+
     def _build_diagnostics_sync(self, event: AstrMessageEvent) -> Dict[str, Any]:
         node_v = self._run_simple_cmd("node -v")
         mem_mb = self._mem_available_mb()
@@ -1436,6 +1739,16 @@ class OpenClawAstrAssistant(Star):
             "executor_priority": str(
                 self.config.get("executor_priority", "codex_then_gemini_then_shell")
             ).strip(),
+            "backend_api_url": self._backend_base_url(),
+            "executor_backend_enabled": _safe_bool(
+                self.config.get("executor_backend_enabled", True),
+                True,
+            ),
+            "model_sync_auto_push": _safe_bool(
+                self.config.get("model_sync_auto_push", True),
+                True,
+            ),
+            "last_backend_sync": self._last_backend_sync,
             "permission_level": self._level_name_from_int(self._get_global_permission_level()),
             "max_parallel_turns": self._semaphore_limit,
             "configured_parallel_turns": self._configured_parallel_turns,
@@ -1457,6 +1770,9 @@ class OpenClawAstrAssistant(Star):
         gateway_ok = False
         gateway_msg = ""
         responses_error_type = ""
+        backend_ok = False
+        backend_msg = ""
+        backend_error_type = ""
         try:
             probe_payload = {
                 "model": f"openclaw:{str(self.config.get('gateway_agent_id', 'main')).strip() or 'main'}",
@@ -1471,6 +1787,24 @@ class OpenClawAstrAssistant(Star):
         except Exception as e:
             gateway_msg = str(e)
             responses_error_type = self._classify_gateway_probe_error(gateway_msg)
+
+        if data["backend_api_url"]:
+            try:
+                resp = await self._backend_get_json("/api/v1/status")
+                state = resp.get("state", {}) if isinstance(resp.get("state"), dict) else {}
+                queue_size = (
+                    state.get("worker", {}).get("queue_size")
+                    if isinstance(state.get("worker"), dict)
+                    else "?"
+                )
+                backend_ok = True
+                backend_msg = f"ok(queue={queue_size})"
+            except Exception as e:
+                backend_msg = str(e)
+                backend_error_type = self._classify_backend_error(backend_msg)
+        else:
+            backend_msg = "未配置"
+            backend_error_type = "backend_unreachable"
 
         lines = [
             "助手诊断",
@@ -1488,11 +1822,23 @@ class OpenClawAstrAssistant(Star):
             f"- 命令冲突策略: {self._command_conflict_policy()}",
             f"- 网关主地址: {data['gateway_primary_url'] or '(未配置)'}",
             f"- 网关备地址: {data['gateway_backup_url'] or '(未配置)'}",
+            f"- 后端地址: {data['backend_api_url'] or '(未配置)'}",
             f"- 执行器优先级: {data['executor_priority']}",
+            f"- 后端执行器启用: {data['executor_backend_enabled']}",
+            f"- 模型自动推送: {data['model_sync_auto_push']}",
             f"- 网关探测: {'OK' if gateway_ok else 'FAIL'} ({_truncate(gateway_msg, 220)})",
             (
                 "- Responses端点状态: "
                 + ("ok" if gateway_ok else f"fail/{responses_error_type or 'unknown'}")
+            ),
+            (
+                "- 后端探测: "
+                + ("OK" if backend_ok else "FAIL")
+                + f" ({_truncate(backend_msg, 220)})"
+            ),
+            (
+                "- 后端状态: "
+                + ("ok" if backend_ok else f"fail/{backend_error_type or 'unknown'}")
             ),
             f"- 熔断状态: {'OPEN' if _now_ts() < data['circuit_open_until'] else 'CLOSED'}",
             f"- 主网关连续失败: {data['primary_failures']}",
@@ -1503,6 +1849,10 @@ class OpenClawAstrAssistant(Star):
             ),
             f"- 运行用户UID: {data['runtime_uid']}",
             f"- 拦截计数: {json.dumps(data['block_counters'], ensure_ascii=False)}",
+            (
+                "- 最后模型推送: "
+                + json.dumps(data.get("last_backend_sync", {}), ensure_ascii=False)
+            ),
         ]
         for item in data.get("warnings", []) or []:
             lines.append(f"- 告警: {item}")
@@ -1514,7 +1864,7 @@ class OpenClawAstrAssistant(Star):
         self._save_session_state()
         return "当前会话上下文已重置。"
 
-    def _export_model_mapping(self, event: AstrMessageEvent) -> str:
+    def _collect_model_mapping_payload(self, event: AstrMessageEvent) -> Dict[str, Any]:
         providers = []
         try:
             for p in self.context.get_all_providers():
@@ -1524,6 +1874,12 @@ class OpenClawAstrAssistant(Star):
                         {
                             "id": meta.id,
                             "model": meta.model,
+                            "provider_type": str(getattr(meta, "type", "") or ""),
+                            "base_url": str(
+                                getattr(meta, "api_base", "")
+                                or getattr(meta, "base_url", "")
+                                or ""
+                            ),
                         }
                     )
                 except Exception:
@@ -1536,23 +1892,103 @@ class OpenClawAstrAssistant(Star):
             cur = self.context.get_using_provider(getattr(event, "unified_msg_origin", None))
             if cur:
                 m = cur.meta()
-                using = {"id": m.id, "model": m.model}
+                using = {
+                    "id": m.id,
+                    "model": m.model,
+                    "provider_type": str(getattr(m, "type", "") or ""),
+                    "base_url": str(
+                        getattr(m, "api_base", "")
+                        or getattr(m, "base_url", "")
+                        or ""
+                    ),
+                }
         except Exception:
             using = None
 
-        payload = {
+        return {
             "exported_at": _iso_now(),
             "astr_provider_count": len(providers),
             "using_provider": using,
             "providers": providers,
         }
+
+    async def _push_model_mapping_to_backend(
+        self,
+        payload: Dict[str, Any],
+        source: str = "plugin_push",
+    ) -> Dict[str, Any]:
+        start_ts = _now_ts()
+        if not self._backend_is_configured():
+            rec = {
+                "time": _iso_now(),
+                "ok": False,
+                "message": "backend_api_url 未配置，未推送",
+                "error_code": "backend_unreachable",
+                "trace_id": "",
+                "provider_count": len(payload.get("providers", []) or []),
+            }
+            self._last_backend_sync = rec
+            return rec
+
+        req_payload = dict(payload)
+        req_payload["source"] = source
+
+        try:
+            resp = await self._backend_post_json("/api/v1/models/import-astr", req_payload)
+            imported = resp.get("imported", {}) if isinstance(resp.get("imported"), dict) else {}
+            rec = {
+                "time": _iso_now(),
+                "ok": True,
+                "message": "已推送到后端",
+                "error_code": "",
+                "trace_id": str(resp.get("trace_id", "")),
+                "provider_count": int(imported.get("provider_count", len(payload.get("providers", [])))),
+                "latency_ms": int((_now_ts() - start_ts) * 1000),
+            }
+            self._last_backend_sync = rec
+            return rec
+        except Exception as e:
+            msg = str(e)
+            rec = {
+                "time": _iso_now(),
+                "ok": False,
+                "message": msg,
+                "error_code": self._classify_backend_error(msg),
+                "trace_id": "",
+                "provider_count": len(payload.get("providers", []) or []),
+                "latency_ms": int((_now_ts() - start_ts) * 1000),
+            }
+            self._last_backend_sync = rec
+            return rec
+
+    async def _export_model_mapping(self, event: AstrMessageEvent) -> str:
+        payload = self._collect_model_mapping_payload(event)
         out_path = self._data_dir / "astr_provider_export.json"
         out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        return (
-            f"模型映射已导出：{out_path}\n"
-            f"提供商数量：{len(providers)}\n"
-            f"当前会话模型：{json.dumps(using, ensure_ascii=False)}"
-        )
+
+        lines = [
+            f"模型映射已导出：{out_path}",
+            f"提供商数量：{len(payload.get('providers', []) or [])}",
+            f"当前会话模型：{json.dumps(payload.get('using_provider'), ensure_ascii=False)}",
+        ]
+
+        if _safe_bool(self.config.get("model_sync_auto_push", True), True):
+            sync = await self._push_model_mapping_to_backend(payload, source="plugin_push")
+            if sync["ok"]:
+                lines.append(
+                    "后端推送结果：成功"
+                    f"（provider_count={sync.get('provider_count', 0)}, "
+                    f"trace_id={sync.get('trace_id', '') or 'n/a'}）"
+                )
+            else:
+                lines.append(
+                    "后端推送结果：失败"
+                    f"（error_code={sync.get('error_code', '') or 'unknown'}, "
+                    f"message={_truncate(str(sync.get('message', '')), 220)}）"
+                )
+        else:
+            lines.append("后端推送结果：已关闭（model_sync_auto_push=false）")
+        return "\n".join(lines)
 
     def _build_help_text(self) -> str:
         prefix = str(self.config.get("trigger_prefix", "助手")).strip() or "助手"
@@ -1642,6 +2078,8 @@ class OpenClawAstrAssistant(Star):
             op = str(args.get("operation", "")).strip().lower()
             if op in {"write", "append", "delete"}:
                 return True
+        if tool_name == "backend_exec_job":
+            return True
         if tool_name == "astr_exec_command":
             cmd = str(args.get("command_name", "")).strip().lower()
             for kw in (
@@ -2088,6 +2526,8 @@ class OpenClawAstrAssistant(Star):
             warnings.append(
                 f"检测到配置并发={self._configured_parallel_turns}，当前运行已强制为 1。"
             )
+        if self._backend_base_url() and not str(self.config.get("backend_api_token", "")).strip():
+            warnings.append("已配置后端地址但未配置 backend_api_token，后端 API 探测可能鉴权失败。")
         return warnings
 
     def _classify_gateway_probe_error(self, msg: str) -> str:
@@ -2109,6 +2549,20 @@ class OpenClawAstrAssistant(Star):
         ):
             return "network_or_unreachable"
         return "unknown"
+
+    def _classify_backend_error(self, msg: str) -> str:
+        s = (msg or "").lower()
+        if "http 401" in s or "http 403" in s or "unauthorized" in s or "forbidden" in s:
+            return "auth_failed"
+        if "http 404" in s:
+            return "backend_not_found"
+        if "connection refused" in s or "cannot connect" in s:
+            return "backend_unreachable"
+        if "timed out" in s or "timeout" in s:
+            return "backend_timeout"
+        if "backend_api_url 未配置" in msg:
+            return "backend_unreachable"
+        return "backend_error"
 
     def _pick_non_root_user(self) -> str:
         for name in ("nobody", "daemon"):
@@ -2186,6 +2640,8 @@ class OpenClawAstrAssistant(Star):
         decision_reason: str = "",
         error_code: str = "",
         denied: bool = False,
+        backend_job_id: str = "",
+        executor: str = "",
     ):
         try:
             rec = {
@@ -2204,6 +2660,8 @@ class OpenClawAstrAssistant(Star):
                 "denied": denied,
                 "decision_reason": decision_reason,
                 "error_code": error_code,
+                "backend_job_id": backend_job_id,
+                "executor": executor,
                 "latency_ms": latency_ms,
                 "error": error,
             }
